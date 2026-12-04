@@ -1,0 +1,965 @@
+-- sm_lone korean version 1.0
+-- Roblox Luau helper with one UI: auto level, auto boss, auto dungeon (easy / normal / hard).
+-- Run from an executor:  loadstring(game:HttpGet("<raw url of this file>"))()
+
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local CoreGui = game:GetService("CoreGui")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Workspace = game:GetService("Workspace")
+local LocalPlayer = Players.LocalPlayer
+
+local globals = (getgenv and getgenv()) or _G
+if globals.SM_LONE_SHUTDOWN then
+    pcall(globals.SM_LONE_SHUTDOWN)
+end
+
+---------------------------------------------------------------------------
+-- CONFIG: every game-specific value lives here.
+-- nil or an empty table means "not measured yet"; the matching feature stays
+-- gated and its status line names exactly what is missing.
+--
+-- Quests[i] = {
+--     MinLevel = number, MaxLevel = number,
+--     MobFolderPath = "Workspace.<container that directly holds the mob models>",
+--     MobName = "plain substring of the mob model name" or nil,
+--     Accept = function(quest) ... end,  -- optional, the measured quest-accept remote call
+--     KillsPerQuest = number,            -- optional, re-run Accept after this many kills
+-- }
+-- Boss.Entries[i] = { Name = "label", ContainerPath = "Workspace.<...>", ModelName = "exact model name" }
+-- Dungeon.Enter = { Easy = function() end, Normal = function() end, Hard = function() end }
+---------------------------------------------------------------------------
+local CONFIG = {
+    Access = {
+        Key = "tssy872417!",          -- key typed on the start screen; the script does not start without a match
+    },
+    Build = {
+        MeasuredOn = 26.12.04,   -- free text: game version or date the values below were measured on
+        PlaceIds = {},      -- set of allowed game.PlaceId values, written as { [123456789] = true }
+    },
+    Level = {
+        Target = 5450,      -- taken from the request, not verified against the game
+        ValuePath = nil,    -- dotted path under LocalPlayer to the Level IntValue/NumberValue
+        Quests = {},
+    },
+    Boss = {
+        Entries = {},
+    },
+    Dungeon = {
+        EnemiesPath = nil,  -- dotted path (from game) of the container that directly holds dungeon enemy models
+        InDungeon = nil,    -- function() -> boolean, true while the player is inside a dungeon run
+        Enter = {},
+        EnterCooldownSec = 5,
+    },
+    Combat = {
+        Attack = nil,       -- function(mob) with the measured attack remote call, or the string "Tool"
+        TickSec = 0.15,     -- uncalibrated
+        Offset = CFrame.new(0, 3, 4), -- uncalibrated: where to stand relative to the target's HumanoidRootPart
+        TargetTimeoutSec = 30,        -- uncalibrated
+    },
+}
+
+local DIFFICULTIES = {
+    { key = "Easy", label = "이지" },
+    { key = "Normal", label = "노말" },
+    { key = "Hard", label = "하드" },
+}
+
+local TITLES = {
+    level = "자동 레벨업",
+    boss = "자동 보스",
+    dungeon = "자동 던전",
+    record = "기록",
+}
+
+local COLORS = {
+    background = Color3.fromRGB(24, 24, 28),
+    row = Color3.fromRGB(38, 38, 46),
+    on = Color3.fromRGB(46, 160, 90),
+    off = Color3.fromRGB(70, 70, 82),
+    pick = Color3.fromRGB(70, 110, 200),
+    text = Color3.fromRGB(235, 235, 240),
+    subtext = Color3.fromRGB(160, 160, 172),
+}
+
+local MAX_CHILDREN_SCANNED = 2000
+local RECORD_MAX_LINES = 2000
+
+---------------------------------------------------------------------------
+-- UI helpers shared by the key screen and the main window
+---------------------------------------------------------------------------
+local function make(className, props, parent)
+    local inst = Instance.new(className)
+    for key, value in pairs(props) do
+        inst[key] = value
+    end
+    inst.Parent = parent
+    return inst
+end
+
+local function attachGui(gui)
+    if gethui then
+        pcall(function()
+            gui.Parent = gethui()
+        end)
+    end
+    if not gui.Parent then
+        pcall(function()
+            gui.Parent = CoreGui
+        end)
+    end
+    if not gui.Parent then
+        gui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+    end
+end
+
+---------------------------------------------------------------------------
+-- Key screen: nothing below this block runs until the configured key is entered.
+-- The check happens on the client and the key sits in this file, so it keeps
+-- casual users out; it does not stop someone who reads or edits the source.
+---------------------------------------------------------------------------
+local function requestAccessKey()
+    local expected = CONFIG.Access.Key
+    local gate = Instance.new("BindableEvent")
+    local finished = false
+    local function finish(granted)
+        if finished then
+            return
+        end
+        finished = true
+        gate:Fire(granted)
+    end
+
+    local keyGui = Instance.new("ScreenGui")
+    keyGui.Name = "sm_lone_kr_key"
+    keyGui.ResetOnSpawn = false
+    keyGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    attachGui(keyGui)
+
+    local panel = make("Frame", {
+        Size = UDim2.new(0, 300, 0, 176),
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = UDim2.new(0.5, 0, 0.5, 0),
+        BackgroundColor3 = COLORS.background,
+        BorderSizePixel = 0,
+        Active = true,
+    }, keyGui)
+    make("UICorner", { CornerRadius = UDim.new(0, 8) }, panel)
+    make("TextLabel", {
+        Size = UDim2.new(1, -44, 0, 32),
+        Position = UDim2.new(0, 12, 0, 0),
+        BackgroundTransparency = 1,
+        Font = Enum.Font.SourceSansBold,
+        TextSize = 16,
+        TextColor3 = COLORS.text,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        Text = "sm_lone 한국어 v1.0",
+    }, panel)
+    local closeButton = make("TextButton", {
+        Size = UDim2.new(0, 28, 0, 24),
+        Position = UDim2.new(1, -34, 0, 4),
+        BackgroundColor3 = COLORS.off,
+        TextColor3 = COLORS.text,
+        Font = Enum.Font.SourceSansBold,
+        TextSize = 16,
+        Text = "X",
+    }, panel)
+    make("UICorner", { CornerRadius = UDim.new(0, 6) }, closeButton)
+    make("TextLabel", {
+        Size = UDim2.new(1, -24, 0, 20),
+        Position = UDim2.new(0, 12, 0, 40),
+        BackgroundTransparency = 1,
+        Font = Enum.Font.SourceSans,
+        TextSize = 14,
+        TextColor3 = COLORS.subtext,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        Text = "키를 입력하세요",
+    }, panel)
+    local input = make("TextBox", {
+        Size = UDim2.new(1, -24, 0, 34),
+        Position = UDim2.new(0, 12, 0, 64),
+        BackgroundColor3 = COLORS.row,
+        TextColor3 = COLORS.text,
+        PlaceholderText = "키",
+        PlaceholderColor3 = COLORS.subtext,
+        Font = Enum.Font.SourceSans,
+        TextSize = 16,
+        ClearTextOnFocus = false,
+        Text = "",
+    }, panel)
+    make("UICorner", { CornerRadius = UDim.new(0, 6) }, input)
+    local submitButton = make("TextButton", {
+        Size = UDim2.new(1, -24, 0, 32),
+        Position = UDim2.new(0, 12, 0, 106),
+        BackgroundColor3 = COLORS.pick,
+        TextColor3 = COLORS.text,
+        Font = Enum.Font.SourceSansBold,
+        TextSize = 16,
+        Text = "확인",
+    }, panel)
+    make("UICorner", { CornerRadius = UDim.new(0, 6) }, submitButton)
+    local message = make("TextLabel", {
+        Size = UDim2.new(1, -24, 0, 28),
+        Position = UDim2.new(0, 12, 0, 142),
+        BackgroundTransparency = 1,
+        Font = Enum.Font.SourceSans,
+        TextSize = 13,
+        TextColor3 = COLORS.subtext,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextYAlignment = Enum.TextYAlignment.Top,
+        TextWrapped = true,
+        Text = "",
+    }, panel)
+
+    local keyIsSet = type(expected) == "string" and expected ~= ""
+    if not keyIsSet then
+        message.Text = "키가 설정되지 않았습니다 (CONFIG.Access.Key)"
+    end
+
+    local function submit()
+        if not keyIsSet then
+            message.Text = "키가 설정되지 않았습니다 (CONFIG.Access.Key)"
+            return
+        end
+        local typed = string.match(input.Text, "^%s*(.-)%s*$")
+        if typed == expected then
+            finish(true)
+        else
+            input.Text = ""
+            message.Text = "키가 올바르지 않습니다"
+        end
+    end
+    submitButton.MouseButton1Click:Connect(submit)
+    input.FocusLost:Connect(function(enterPressed)
+        if enterPressed then
+            submit()
+        end
+    end)
+    closeButton.MouseButton1Click:Connect(function()
+        finish(false)
+    end)
+
+    -- Running the script again while this screen is open closes it first.
+    local function abort()
+        finish(false)
+    end
+    globals.SM_LONE_SHUTDOWN = abort
+
+    local granted = gate.Event:Wait()
+    keyGui:Destroy()
+    gate:Destroy()
+    if globals.SM_LONE_SHUTDOWN == abort then
+        globals.SM_LONE_SHUTDOWN = nil
+    end
+    return granted == true
+end
+
+if not requestAccessKey() then
+    return
+end
+
+---------------------------------------------------------------------------
+-- State
+---------------------------------------------------------------------------
+local alive = true
+local connections = {}
+local screenGui
+local state = { level = false, boss = false, dungeon = false, record = false }
+local generation = { level = 0, boss = 0, dungeon = 0 }
+local selectedDifficulty = "Easy"
+local statusLabels = {}
+local toggleButtons = {}
+local difficultyButtons = {}
+local levelProgress = { quest = nil, kills = 0 }
+local lastDungeonEnterAt = -math.huge
+local runners = {}
+local refreshToggle
+
+local function connect(signal, handler)
+    local connection = signal:Connect(handler)
+    connections[#connections + 1] = connection
+    return connection
+end
+
+local function setStatus(name, text)
+    local label = statusLabels[name]
+    if label then
+        label.Text = text
+    end
+end
+
+---------------------------------------------------------------------------
+-- World helpers
+---------------------------------------------------------------------------
+local function resolve(root, path)
+    local node = root
+    for part in string.gmatch(path, "[^%.]+") do
+        node = node:FindFirstChild(part)
+        if not node then
+            return nil
+        end
+    end
+    return node
+end
+
+local function myRoot()
+    local character = LocalPlayer.Character
+    if not character then
+        return nil
+    end
+    local root = character:FindFirstChild("HumanoidRootPart")
+    local humanoid = character:FindFirstChildOfClass("Humanoid")
+    if root and humanoid and humanoid.Health > 0 then
+        return root
+    end
+    return nil
+end
+
+local function aliveModel(model)
+    if not (model and model.Parent) then
+        return false
+    end
+    local humanoid = model:FindFirstChildOfClass("Humanoid")
+    local root = model:FindFirstChild("HumanoidRootPart")
+    return humanoid ~= nil and root ~= nil and humanoid.Health == humanoid.Health and humanoid.Health > 0
+end
+
+local function nearestAlive(container, plainName)
+    local root = myRoot()
+    if not root then
+        return nil
+    end
+    local best, bestDistance = nil, math.huge
+    local scanned = 0
+    for _, child in ipairs(container:GetChildren()) do
+        scanned = scanned + 1
+        if scanned > MAX_CHILDREN_SCANNED then
+            break
+        end
+        if child:IsA("Model") and aliveModel(child)
+            and (plainName == nil or string.find(child.Name, plainName, 1, true)) then
+            local distance = (child.HumanoidRootPart.Position - root.Position).Magnitude
+            if distance == distance and distance < bestDistance then
+                best, bestDistance = child, distance
+            end
+        end
+    end
+    return best
+end
+
+local function performAttack(mob)
+    local attack = CONFIG.Combat.Attack
+    if type(attack) == "function" then
+        attack(mob)
+        return true
+    end
+    local character = LocalPlayer.Character
+    local tool = character and character:FindFirstChildOfClass("Tool")
+    if not tool then
+        return false
+    end
+    tool:Activate()
+    return true
+end
+
+-- Returns true when the target is no longer alive (killed or despawned).
+local function engage(mob, name, isActive)
+    local deadline = os.clock() + CONFIG.Combat.TargetTimeoutSec
+    while isActive() and aliveModel(mob) and os.clock() < deadline do
+        local root = myRoot()
+        if not root then
+            return false
+        end
+        root.CFrame = mob.HumanoidRootPart.CFrame * CONFIG.Combat.Offset
+        root.AssemblyLinearVelocity = Vector3.zero
+        if not performAttack(mob) then
+            setStatus(name, "공격 실패: 장착된 도구 없음")
+        end
+        task.wait(CONFIG.Combat.TickSec)
+    end
+    return not aliveModel(mob)
+end
+
+---------------------------------------------------------------------------
+-- Gating
+---------------------------------------------------------------------------
+local function missingFor(name)
+    local missing = {}
+    local function need(ok, label)
+        if not ok then
+            missing[#missing + 1] = label
+        end
+    end
+
+    need(CONFIG.Build.PlaceIds[game.PlaceId] == true, "Build.PlaceIds (현재 PlaceId " .. tostring(game.PlaceId) .. ")")
+    local attack = CONFIG.Combat.Attack
+    need(type(attack) == "function" or attack == "Tool", "Combat.Attack")
+
+    if name == "level" then
+        need(type(CONFIG.Level.ValuePath) == "string", "Level.ValuePath")
+        need(#CONFIG.Level.Quests > 0, "Level.Quests")
+        for i, quest in ipairs(CONFIG.Level.Quests) do
+            need(type(quest.MinLevel) == "number" and type(quest.MaxLevel) == "number" and quest.MinLevel <= quest.MaxLevel,
+                "Quests[" .. i .. "] 레벨 범위")
+            need(type(quest.MobFolderPath) == "string", "Quests[" .. i .. "].MobFolderPath")
+        end
+    elseif name == "boss" then
+        need(#CONFIG.Boss.Entries > 0, "Boss.Entries")
+        for i, entry in ipairs(CONFIG.Boss.Entries) do
+            need(type(entry.ContainerPath) == "string" and type(entry.ModelName) == "string", "Boss.Entries[" .. i .. "]")
+        end
+    elseif name == "dungeon" then
+        need(type(CONFIG.Dungeon.EnemiesPath) == "string", "Dungeon.EnemiesPath")
+        need(type(CONFIG.Dungeon.InDungeon) == "function", "Dungeon.InDungeon")
+        need(type(CONFIG.Dungeon.Enter[selectedDifficulty]) == "function", "Dungeon.Enter." .. selectedDifficulty)
+    end
+    return missing
+end
+
+local function setFeature(name, on, reason)
+    if on then
+        if state[name] then
+            return
+        end
+        local missing = missingFor(name)
+        if #missing > 0 then
+            setStatus(name, "설정 필요: " .. table.concat(missing, ", "))
+            return
+        end
+        if name == "level" then
+            levelProgress.quest = nil
+            levelProgress.kills = 0
+        end
+        state[name] = true
+        generation[name] = generation[name] + 1
+        local myGeneration = generation[name]
+        local function isActive()
+            return alive and state[name] and generation[name] == myGeneration
+        end
+        setStatus(name, "시작")
+        task.spawn(function()
+            while isActive() do
+                local ok, err = pcall(runners[name], isActive)
+                if not ok then
+                    setStatus(name, "오류: " .. tostring(err))
+                    task.wait(1)
+                end
+                task.wait(0.1)
+            end
+        end)
+    else
+        state[name] = false
+        generation[name] = generation[name] + 1
+        setStatus(name, reason and ("꺼짐: " .. reason) or "꺼짐")
+    end
+    if refreshToggle then
+        refreshToggle(name)
+    end
+end
+
+---------------------------------------------------------------------------
+-- Feature loops (one step per call, driven by setFeature)
+---------------------------------------------------------------------------
+runners.level = function(isActive)
+    local valueObject = resolve(LocalPlayer, CONFIG.Level.ValuePath)
+    local level = valueObject and tonumber(valueObject.Value)
+    if not level or level ~= level then
+        setStatus("level", "레벨 값을 읽을 수 없음: " .. CONFIG.Level.ValuePath)
+        task.wait(1)
+        return
+    end
+    if level >= CONFIG.Level.Target then
+        setFeature("level", false, "목표 레벨 도달 (" .. level .. ")")
+        return
+    end
+
+    local quest
+    for _, candidate in ipairs(CONFIG.Level.Quests) do
+        if level >= candidate.MinLevel and level <= candidate.MaxLevel then
+            quest = candidate
+            break
+        end
+    end
+    if not quest then
+        setStatus("level", "레벨 " .. level .. "에 맞는 퀘스트 설정 없음")
+        task.wait(1)
+        return
+    end
+
+    local needsAccept = quest ~= levelProgress.quest
+        or (quest.KillsPerQuest ~= nil and levelProgress.kills >= quest.KillsPerQuest)
+    if needsAccept then
+        if quest.Accept then
+            quest.Accept(quest)
+        end
+        levelProgress.quest = quest
+        levelProgress.kills = 0
+    end
+
+    local folder = resolve(game, quest.MobFolderPath)
+    if not folder then
+        setStatus("level", "몹 폴더 없음: " .. quest.MobFolderPath)
+        task.wait(1)
+        return
+    end
+    local mob = nearestAlive(folder, quest.MobName)
+    if not mob then
+        setStatus("level", "몹 대기 중 (Lv." .. level .. ")")
+        task.wait(0.5)
+        return
+    end
+    setStatus("level", "Lv." .. level .. " 사냥: " .. mob.Name)
+    if engage(mob, "level", isActive) then
+        levelProgress.kills = levelProgress.kills + 1
+    end
+end
+
+runners.boss = function(isActive)
+    for _, entry in ipairs(CONFIG.Boss.Entries) do
+        local container = resolve(game, entry.ContainerPath)
+        local boss = container and container:FindFirstChild(entry.ModelName)
+        if boss and boss:IsA("Model") and aliveModel(boss) then
+            setStatus("boss", "보스 전투: " .. (entry.Name or entry.ModelName))
+            engage(boss, "boss", isActive)
+            return
+        end
+    end
+    setStatus("boss", "보스 대기 중")
+    task.wait(1)
+end
+
+runners.dungeon = function(isActive)
+    local dungeon = CONFIG.Dungeon
+    local enter = dungeon.Enter[selectedDifficulty]
+    if type(enter) ~= "function" then
+        setStatus("dungeon", "설정 필요: Dungeon.Enter." .. selectedDifficulty)
+        task.wait(1)
+        return
+    end
+    if not dungeon.InDungeon() then
+        if os.clock() - lastDungeonEnterAt >= dungeon.EnterCooldownSec then
+            lastDungeonEnterAt = os.clock()
+            setStatus("dungeon", "입장 시도: " .. selectedDifficulty)
+            enter()
+        end
+        task.wait(0.5)
+        return
+    end
+    local enemies = resolve(game, dungeon.EnemiesPath)
+    local mob = enemies and nearestAlive(enemies, nil)
+    if not mob then
+        setStatus("dungeon", "던전 진행 중 (적 대기)")
+        task.wait(0.5)
+        return
+    end
+    setStatus("dungeon", "던전 전투: " .. mob.Name)
+    engage(mob, "dungeon", isActive)
+end
+
+---------------------------------------------------------------------------
+-- Measuring tools: scan (candidate paths) and remote recorder (call arguments)
+---------------------------------------------------------------------------
+local recordLines = {}
+local recordStart = os.clock()
+local recorderInstalled = false
+
+local function formatValue(value, depth)
+    local kind = typeof(value)
+    if kind == "string" then
+        return string.format("%q", value)
+    elseif kind == "Instance" then
+        return "Instance<" .. value:GetFullName() .. ">"
+    elseif kind == "table" then
+        if depth >= 2 then
+            return "{...}"
+        end
+        local parts, count = {}, 0
+        for k, v in pairs(value) do
+            count = count + 1
+            if count > 12 then
+                parts[#parts + 1] = "..."
+                break
+            end
+            parts[#parts + 1] = "[" .. formatValue(k, depth + 1) .. "]=" .. formatValue(v, depth + 1)
+        end
+        return "{" .. table.concat(parts, ", ") .. "}"
+    end
+    return tostring(value)
+end
+
+local function logRemoteCall(remote, method, ...)
+    local args = table.pack(...)
+    local parts = {}
+    for i = 1, math.min(args.n, 8) do
+        parts[i] = formatValue(args[i], 0)
+    end
+    recordLines[#recordLines + 1] = string.format("[%.3f] %s %s (%s)",
+        os.clock() - recordStart, method, remote:GetFullName(), table.concat(parts, ", "))
+    if #recordLines > RECORD_MAX_LINES then
+        table.remove(recordLines, 1)
+    end
+end
+
+local function installRecorder()
+    if recorderInstalled then
+        return true
+    end
+    if not (hookmetamethod and getnamecallmethod and newcclosure and checkcaller) then
+        return false
+    end
+    local original
+    original = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
+        if state.record and alive then
+            local method = getnamecallmethod()
+            if (method == "FireServer" or method == "InvokeServer") and not checkcaller() then
+                pcall(logRemoteCall, self, method, ...)
+            end
+        end
+        return original(self, ...)
+    end))
+    recorderInstalled = true
+    return true
+end
+
+local function deliverLines(lines, fileName)
+    local text = table.concat(lines, "\n")
+    if writefile then
+        local ok, err = pcall(writefile, fileName, text)
+        setStatus("dev", ok and (fileName .. " 저장됨 (" .. #lines .. "줄)") or ("저장 실패: " .. tostring(err)))
+        return
+    end
+    if setclipboard then
+        setclipboard(text)
+        setStatus("dev", "writefile 없음: 클립보드에 복사됨 (" .. #lines .. "줄)")
+        return
+    end
+    for _, line in ipairs(lines) do
+        print(line)
+    end
+    setStatus("dev", "writefile 없음: 콘솔에 출력함 (" .. #lines .. "줄)")
+end
+
+local function runScan()
+    local lines = {
+        "PlaceId=" .. tostring(game.PlaceId),
+        "GameId=" .. tostring(game.GameId),
+        "",
+        "-- LocalPlayer 아래 숫자 값 (레벨 경로 후보, LocalPlayer 기준 상대 경로)",
+    }
+    local prefix = LocalPlayer:GetFullName() .. "."
+    local count = 0
+    for _, inst in ipairs(LocalPlayer:GetDescendants()) do
+        if inst:IsA("IntValue") or inst:IsA("NumberValue") then
+            count = count + 1
+            if count > 200 then
+                lines[#lines + 1] = "... (200개에서 중단)"
+                break
+            end
+            lines[#lines + 1] = string.sub(inst:GetFullName(), #prefix + 1) .. " = " .. tostring(inst.Value)
+        end
+    end
+
+    lines[#lines + 1] = ""
+    lines[#lines + 1] = "-- ReplicatedStorage의 RemoteEvent / RemoteFunction"
+    count = 0
+    for _, inst in ipairs(ReplicatedStorage:GetDescendants()) do
+        if inst:IsA("RemoteEvent") or inst:IsA("RemoteFunction") then
+            count = count + 1
+            if count > 500 then
+                lines[#lines + 1] = "... (500개에서 중단)"
+                break
+            end
+            lines[#lines + 1] = inst.ClassName .. " " .. inst:GetFullName()
+        end
+    end
+
+    lines[#lines + 1] = ""
+    lines[#lines + 1] = "-- Humanoid 모델을 직접 가진 컨테이너 (몹 / 보스 / 던전 적 후보)"
+    local groups, order = {}, {}
+    local scanned = 0
+    for _, inst in ipairs(Workspace:GetDescendants()) do
+        scanned = scanned + 1
+        if scanned > 50000 then
+            lines[#lines + 1] = "... (Workspace 50000개에서 중단)"
+            break
+        end
+        if inst:IsA("Humanoid") then
+            local model = inst.Parent
+            if model and model.Parent and not Players:GetPlayerFromCharacter(model) then
+                local key = model.Parent:GetFullName()
+                local group = groups[key]
+                if not group then
+                    group = { count = 0, sample = model.Name }
+                    groups[key] = group
+                    order[#order + 1] = key
+                end
+                group.count = group.count + 1
+            end
+        end
+    end
+    for _, key in ipairs(order) do
+        lines[#lines + 1] = string.format("%s  (모델 %d개, 예: %s)", key, groups[key].count, groups[key].sample)
+    end
+
+    deliverLines(lines, "sm_lone_scan.txt")
+end
+
+local function setRecording(on)
+    if on then
+        if not installRecorder() then
+            setStatus("dev", "기록 불가: 실행기가 hookmetamethod / getnamecallmethod / checkcaller를 지원하지 않음")
+            return
+        end
+        state.record = true
+        setStatus("dev", "기록 중: 게임에서 퀘스트 수락, 공격, 던전 입장을 직접 해보세요")
+    else
+        state.record = false
+        setStatus("dev", "기록 중지 (" .. #recordLines .. "줄)")
+    end
+    refreshToggle("record")
+end
+
+---------------------------------------------------------------------------
+-- Shutdown (the recorder hook stays installed as a pass-through until the game restarts)
+---------------------------------------------------------------------------
+local function shutdown()
+    if not alive then
+        return
+    end
+    alive = false
+    for name in pairs(generation) do
+        state[name] = false
+        generation[name] = generation[name] + 1
+    end
+    state.record = false
+    for _, connection in ipairs(connections) do
+        connection:Disconnect()
+    end
+    connections = {}
+    if screenGui then
+        screenGui:Destroy()
+    end
+    if globals.SM_LONE_SHUTDOWN == shutdown then
+        globals.SM_LONE_SHUTDOWN = nil
+    end
+end
+globals.SM_LONE_SHUTDOWN = shutdown
+
+---------------------------------------------------------------------------
+-- UI
+---------------------------------------------------------------------------
+screenGui = Instance.new("ScreenGui")
+screenGui.Name = "sm_lone_kr"
+screenGui.ResetOnSpawn = false
+screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+attachGui(screenGui)
+
+local window = make("Frame", {
+    Size = UDim2.new(0, 320, 0, 410),
+    Position = UDim2.new(0, 40, 0, 80),
+    BackgroundColor3 = COLORS.background,
+    BorderSizePixel = 0,
+    Active = true,
+}, screenGui)
+make("UICorner", { CornerRadius = UDim.new(0, 8) }, window)
+
+local titleBar = make("Frame", {
+    Size = UDim2.new(1, 0, 0, 32),
+    BackgroundColor3 = COLORS.row,
+    BorderSizePixel = 0,
+}, window)
+make("UICorner", { CornerRadius = UDim.new(0, 8) }, titleBar)
+make("TextLabel", {
+    Size = UDim2.new(1, -44, 1, 0),
+    Position = UDim2.new(0, 10, 0, 0),
+    BackgroundTransparency = 1,
+    Font = Enum.Font.SourceSansBold,
+    TextSize = 16,
+    TextColor3 = COLORS.text,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    Text = "sm_lone 한국어 v1.0",
+}, titleBar)
+local closeButton = make("TextButton", {
+    Size = UDim2.new(0, 28, 0, 24),
+    Position = UDim2.new(1, -34, 0, 4),
+    BackgroundColor3 = COLORS.off,
+    TextColor3 = COLORS.text,
+    Font = Enum.Font.SourceSansBold,
+    TextSize = 16,
+    Text = "X",
+}, titleBar)
+make("UICorner", { CornerRadius = UDim.new(0, 6) }, closeButton)
+connect(closeButton.MouseButton1Click, shutdown)
+
+local content = make("Frame", {
+    Size = UDim2.new(1, -16, 1, -40),
+    Position = UDim2.new(0, 8, 0, 36),
+    BackgroundTransparency = 1,
+}, window)
+make("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }, content)
+
+local function addFeatureRow(name, order, extraHeight)
+    local row = make("Frame", {
+        Size = UDim2.new(1, 0, 0, 70 + extraHeight),
+        BackgroundColor3 = COLORS.row,
+        BorderSizePixel = 0,
+        LayoutOrder = order,
+    }, content)
+    make("UICorner", { CornerRadius = UDim.new(0, 6) }, row)
+    local button = make("TextButton", {
+        Size = UDim2.new(1, -12, 0, 28),
+        Position = UDim2.new(0, 6, 0, 6),
+        BackgroundColor3 = COLORS.off,
+        TextColor3 = COLORS.text,
+        Font = Enum.Font.SourceSansBold,
+        TextSize = 16,
+        Text = TITLES[name] .. ": 꺼짐",
+    }, row)
+    make("UICorner", { CornerRadius = UDim.new(0, 6) }, button)
+    statusLabels[name] = make("TextLabel", {
+        Size = UDim2.new(1, -12, 0, 30),
+        Position = UDim2.new(0, 6, 0, 36),
+        BackgroundTransparency = 1,
+        Font = Enum.Font.SourceSans,
+        TextSize = 13,
+        TextColor3 = COLORS.subtext,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextYAlignment = Enum.TextYAlignment.Top,
+        TextWrapped = true,
+        Text = "꺼짐",
+    }, row)
+    toggleButtons[name] = button
+    connect(button.MouseButton1Click, function()
+        setFeature(name, not state[name])
+    end)
+    return row
+end
+
+addFeatureRow("level", 1, 0)
+addFeatureRow("boss", 2, 0)
+local dungeonRow = addFeatureRow("dungeon", 3, 34)
+
+local function refreshDifficulty()
+    for key, button in pairs(difficultyButtons) do
+        button.BackgroundColor3 = (key == selectedDifficulty) and COLORS.pick or COLORS.off
+    end
+end
+
+for index, difficulty in ipairs(DIFFICULTIES) do
+    local button = make("TextButton", {
+        Size = UDim2.new(1 / 3, -8, 0, 26),
+        Position = UDim2.new((index - 1) / 3, 6 + (index - 1) * 2, 0, 70),
+        BackgroundColor3 = COLORS.off,
+        TextColor3 = COLORS.text,
+        Font = Enum.Font.SourceSansBold,
+        TextSize = 15,
+        Text = difficulty.label,
+    }, dungeonRow)
+    make("UICorner", { CornerRadius = UDim.new(0, 6) }, button)
+    difficultyButtons[difficulty.key] = button
+    connect(button.MouseButton1Click, function()
+        selectedDifficulty = difficulty.key
+        refreshDifficulty()
+        if not state.dungeon then
+            local missing = missingFor("dungeon")
+            setStatus("dungeon", #missing > 0 and ("설정 필요: " .. table.concat(missing, ", ")) or "꺼짐")
+        end
+    end)
+end
+
+local devRow = make("Frame", {
+    Size = UDim2.new(1, 0, 0, 96),
+    BackgroundColor3 = COLORS.row,
+    BorderSizePixel = 0,
+    LayoutOrder = 4,
+}, content)
+make("UICorner", { CornerRadius = UDim.new(0, 6) }, devRow)
+
+local function addDevButton(index, text)
+    local button = make("TextButton", {
+        Size = UDim2.new(1 / 3, -8, 0, 28),
+        Position = UDim2.new((index - 1) / 3, 6 + (index - 1) * 2, 0, 6),
+        BackgroundColor3 = COLORS.off,
+        TextColor3 = COLORS.text,
+        Font = Enum.Font.SourceSansBold,
+        TextSize = 15,
+        Text = text,
+    }, devRow)
+    make("UICorner", { CornerRadius = UDim.new(0, 6) }, button)
+    return button
+end
+
+local scanButton = addDevButton(1, "스캔")
+local recordButton = addDevButton(2, TITLES.record .. ": 꺼짐")
+local saveLogButton = addDevButton(3, "로그 저장")
+toggleButtons.record = recordButton
+statusLabels.dev = make("TextLabel", {
+    Size = UDim2.new(1, -12, 0, 52),
+    Position = UDim2.new(0, 6, 0, 40),
+    BackgroundTransparency = 1,
+    Font = Enum.Font.SourceSans,
+    TextSize = 13,
+    TextColor3 = COLORS.subtext,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    TextYAlignment = Enum.TextYAlignment.Top,
+    TextWrapped = true,
+    Text = "스캔: PlaceId와 후보 경로를 파일로 저장. 기록: 직접 한 행동의 리모트 호출을 기록.",
+}, devRow)
+
+connect(scanButton.MouseButton1Click, function()
+    local ok, err = pcall(runScan)
+    if not ok then
+        setStatus("dev", "스캔 오류: " .. tostring(err))
+    end
+end)
+connect(recordButton.MouseButton1Click, function()
+    setRecording(not state.record)
+end)
+connect(saveLogButton.MouseButton1Click, function()
+    if #recordLines == 0 then
+        setStatus("dev", "저장할 기록이 없음")
+        return
+    end
+    deliverLines(recordLines, "sm_lone_remotes.txt")
+end)
+
+refreshToggle = function(name)
+    local button = toggleButtons[name]
+    if not button then
+        return
+    end
+    button.Text = TITLES[name] .. (state[name] and ": 켜짐" or ": 꺼짐")
+    button.BackgroundColor3 = state[name] and COLORS.on or COLORS.off
+end
+
+-- Window dragging (mouse and touch) and RightShift to hide / show.
+local dragging, dragStart, startPosition = false, nil, nil
+connect(titleBar.InputBegan, function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        dragging, dragStart, startPosition = true, input.Position, window.Position
+    end
+end)
+connect(UserInputService.InputChanged, function(input)
+    if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+        local delta = input.Position - dragStart
+        window.Position = UDim2.new(startPosition.X.Scale, startPosition.X.Offset + delta.X,
+            startPosition.Y.Scale, startPosition.Y.Offset + delta.Y)
+    end
+end)
+connect(UserInputService.InputEnded, function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        dragging = false
+    end
+end)
+connect(UserInputService.InputBegan, function(input, gameProcessed)
+    if not gameProcessed and input.KeyCode == Enum.KeyCode.RightShift then
+        window.Visible = not window.Visible
+    end
+end)
+
+refreshDifficulty()
+for _, name in ipairs({ "level", "boss", "dungeon" }) do
+    local missing = missingFor(name)
+    setStatus(name, #missing > 0 and ("설정 필요: " .. table.concat(missing, ", ")) or "꺼짐")
+end
+print("[sm_lone] loaded, PlaceId=" .. tostring(game.PlaceId))
