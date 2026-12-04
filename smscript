@@ -1,6 +1,6 @@
 -- sm_lone korean version 1.0
 -- Roblox Luau helper with one UI: auto level, auto boss, auto dungeon (easy / normal / hard).
--- Run from an executor:  loadstring(game:HttpGet("<raw url of this file>"))()
+-- Run from an executor:  loadstring(game:HttpGet("https://raw.githubusercontent.com/SMLONEedit/sm_script/main/smscript"))()
 
 local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
