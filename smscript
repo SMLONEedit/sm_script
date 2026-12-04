@@ -34,7 +34,7 @@ local CONFIG = {
         Key = "tssy872417!",          -- key typed on the start screen; the script does not start without a match
     },
     Build = {
-        MeasuredOn = 26.12.04,   -- free text: game version or date the values below were measured on
+        MeasuredOn = "26.12.04",   -- free text: game version or date the values below were measured on
         PlaceIds = {},      -- set of allowed game.PlaceId values, written as { [123456789] = true }
     },
     Level = {
