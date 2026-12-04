@@ -35,7 +35,7 @@ local CONFIG = {
     },
     Build = {
         MeasuredOn = "26.12.04",   -- free text: game version or date the values below were measured on
-        PlaceIds = {},      -- set of allowed game.PlaceId values, written as { [123456789] = true }
+        PlaceIds = {15759515082},      -- set of allowed game.PlaceId values, written as { [123456789] = true }
     },
     Level = {
         Target = 5450,      -- taken from the request, not verified against the game
