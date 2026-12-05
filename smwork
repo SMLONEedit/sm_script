@@ -1,0 +1,253 @@
+-- sm_lone workspace 탐색기 v1.0
+-- 기능: 트리 보기, 이름 검색, 몬스터(휴머노이드) 후보 목록, 파일 저장
+-- 목적: smscript.lua 의 CONFIG 에 넣을 실제 이름을 게임에서 직접 확인하기
+
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+
+local MAX_CHILDREN_SHOWN = 500
+local MAX_RESULTS = 400
+local DUMP_DEPTH = 6
+local DUMP_FILE = "sm_workspace_dump.txt"
+
+local function notify(text)
+    pcall(function()
+        game:GetService("StarterGui"):SetCore("SendNotification", { Title = "sm_explorer", Text = text, Duration = 5 })
+    end)
+end
+
+local function fullPath(inst)
+    local parts = {}
+    local cur = inst
+    while cur and cur ~= game do
+        table.insert(parts, 1, cur.Name)
+        cur = cur.Parent
+    end
+    return table.concat(parts, ".")
+end
+
+local function copy(text)
+    if setclipboard then
+        setclipboard(text)
+        notify("경로 복사됨")
+    else
+        print(text)
+        notify("setclipboard 미지원, 콘솔(F9)에 출력함")
+    end
+end
+
+------------------------------------------------------------
+-- UI 뼈대
+------------------------------------------------------------
+local parent = (gethui and gethui()) or game:GetService("CoreGui")
+local old = parent:FindFirstChild("sm_explorer_ui")
+if old then old:Destroy() end
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "sm_explorer_ui"
+gui.ResetOnSpawn = false
+gui.Parent = parent
+
+local frame = Instance.new("Frame")
+frame.Size = UDim2.new(0, 460, 0, 420)
+frame.Position = UDim2.new(0.5, -230, 0.5, -210)
+frame.BackgroundColor3 = Color3.fromRGB(25, 25, 30)
+frame.BorderSizePixel = 0
+frame.Active = true
+frame.Draggable = true
+frame.Parent = gui
+
+local function label(text, size, pos, parentObj)
+    local t = Instance.new("TextLabel")
+    t.Size = size
+    t.Position = pos
+    t.BackgroundTransparency = 1
+    t.Text = text
+    t.TextColor3 = Color3.new(1, 1, 1)
+    t.Font = Enum.Font.GothamBold
+    t.TextSize = 14
+    t.Parent = parentObj
+    return t
+end
+
+local function button(text, size, pos)
+    local b = Instance.new("TextButton")
+    b.Size = size
+    b.Position = pos
+    b.BackgroundColor3 = Color3.fromRGB(60, 60, 70)
+    b.TextColor3 = Color3.new(1, 1, 1)
+    b.Font = Enum.Font.Gotham
+    b.TextSize = 12
+    b.Text = text
+    b.Parent = frame
+    return b
+end
+
+label("sm_lone workspace 탐색기", UDim2.new(1, -40, 0, 28), UDim2.new(0, 10, 0, 0), frame).TextXAlignment = Enum.TextXAlignment.Left
+
+local closeBtn = button("X", UDim2.new(0, 28, 0, 24), UDim2.new(1, -34, 0, 2))
+closeBtn.MouseButton1Click:Connect(function() gui:Destroy() end)
+
+local searchBox = Instance.new("TextBox")
+searchBox.Size = UDim2.new(1, -20, 0, 26)
+searchBox.Position = UDim2.new(0, 10, 0, 32)
+searchBox.BackgroundColor3 = Color3.fromRGB(40, 40, 48)
+searchBox.TextColor3 = Color3.new(1, 1, 1)
+searchBox.PlaceholderText = "이름 검색 후 Enter (비우면 트리로 돌아감)"
+searchBox.Text = ""
+searchBox.Font = Enum.Font.Gotham
+searchBox.TextSize = 12
+searchBox.ClearTextOnFocus = false
+searchBox.Parent = frame
+
+local btnTree = button("트리", UDim2.new(0, 90, 0, 26), UDim2.new(0, 10, 0, 64))
+local btnMobs = button("몬스터 후보", UDim2.new(0, 110, 0, 26), UDim2.new(0, 106, 0, 64))
+local btnSave = button("파일 저장", UDim2.new(0, 100, 0, 26), UDim2.new(0, 222, 0, 64))
+
+local list = Instance.new("ScrollingFrame")
+list.Size = UDim2.new(1, -20, 1, -102)
+list.Position = UDim2.new(0, 10, 0, 94)
+list.BackgroundColor3 = Color3.fromRGB(18, 18, 22)
+list.BorderSizePixel = 0
+list.ScrollBarThickness = 6
+list.CanvasSize = UDim2.new(0, 0, 0, 0)
+list.AutomaticCanvasSize = Enum.AutomaticSize.Y
+list.Parent = frame
+
+local layout = Instance.new("UIListLayout")
+layout.Parent = list
+
+local function clearList()
+    for _, c in ipairs(list:GetChildren()) do
+        if c:IsA("GuiObject") then c:Destroy() end
+    end
+end
+
+local function row(text, indent, onClick, onRightClick)
+    local b = Instance.new("TextButton")
+    b.Size = UDim2.new(1, -4, 0, 20)
+    b.BackgroundTransparency = 1
+    b.TextXAlignment = Enum.TextXAlignment.Left
+    b.TextColor3 = Color3.fromRGB(220, 220, 220)
+    b.Font = Enum.Font.Code
+    b.TextSize = 12
+    b.Text = string.rep("  ", indent) .. text
+    b.Parent = list
+    if onClick then b.MouseButton1Click:Connect(onClick) end
+    if onRightClick then b.MouseButton2Click:Connect(onRightClick) end
+    return b
+end
+
+------------------------------------------------------------
+-- 트리 보기 (좌클릭: 펼치기/접기, 우클릭: 경로 복사)
+------------------------------------------------------------
+local expanded = { [workspace] = true }
+
+local renderTree
+
+local function addNode(inst, depth)
+    local kids = inst:GetChildren()
+    local mark = #kids > 0 and (expanded[inst] and "[-] " or "[+] ") or "    "
+    row(mark .. inst.Name .. "  <" .. inst.ClassName .. ">  (" .. #kids .. ")", depth, function()
+        if #kids > 0 then
+            expanded[inst] = not expanded[inst]
+            renderTree()
+        end
+    end, function() copy(fullPath(inst)) end)
+    if expanded[inst] then
+        for i, k in ipairs(kids) do
+            if i > MAX_CHILDREN_SHOWN then
+                row("... 외 " .. (#kids - MAX_CHILDREN_SHOWN) .. "개 생략", depth + 1)
+                break
+            end
+            addNode(k, depth + 1)
+        end
+    end
+end
+
+function renderTree()
+    clearList()
+    addNode(workspace, 0)
+end
+
+------------------------------------------------------------
+-- 검색
+------------------------------------------------------------
+local function renderSearch(query)
+    clearList()
+    query = query:lower()
+    local n = 0
+    for _, obj in ipairs(workspace:GetDescendants()) do
+        if obj.Name:lower():find(query, 1, true) then
+            n = n + 1
+            if n > MAX_RESULTS then
+                row("... 결과가 너무 많아 " .. MAX_RESULTS .. "개까지만 표시", 0)
+                break
+            end
+            row(fullPath(obj) .. "  <" .. obj.ClassName .. ">", 0, function() copy(fullPath(obj)) end)
+        end
+    end
+    if n == 0 then row("결과 없음", 0) end
+end
+
+searchBox.FocusLost:Connect(function(enter)
+    if not enter then return end
+    if searchBox.Text == "" then renderTree() else renderSearch(searchBox.Text) end
+end)
+
+------------------------------------------------------------
+-- 몬스터 후보: 플레이어가 아닌 Humanoid 모델을 이름별로 묶음
+------------------------------------------------------------
+local function renderMobs()
+    clearList()
+    local groups, order = {}, {}
+    for _, obj in ipairs(workspace:GetDescendants()) do
+        if obj:IsA("Humanoid") then
+            local model = obj.Parent
+            if model and model:IsA("Model") and not Players:GetPlayerFromCharacter(model) then
+                local g = groups[model.Name]
+                if not g then
+                    g = { count = 0, maxHp = obj.MaxHealth, path = fullPath(model) }
+                    groups[model.Name] = g
+                    table.insert(order, model.Name)
+                end
+                g.count = g.count + 1
+            end
+        end
+    end
+    table.sort(order)
+    if #order == 0 then row("Humanoid 모델 없음 (몬스터가 아직 스폰되지 않았을 수 있음)", 0) end
+    for _, name in ipairs(order) do
+        local g = groups[name]
+        row(string.format("%s  x%d  최대체력 %s", name, g.count, tostring(g.maxHp)), 0, function() copy(name) end,
+            function() copy(g.path) end)
+        row("경로: " .. g.path, 1)
+    end
+    row("좌클릭: 이름 복사 / 우클릭: 경로 복사", 0)
+end
+
+------------------------------------------------------------
+-- 파일 저장
+------------------------------------------------------------
+local function dumpTree(inst, depth, out)
+    table.insert(out, string.rep("  ", depth) .. inst.Name .. " <" .. inst.ClassName .. ">")
+    if depth >= DUMP_DEPTH then return end
+    for _, k in ipairs(inst:GetChildren()) do dumpTree(k, depth + 1, out) end
+end
+
+btnSave.MouseButton1Click:Connect(function()
+    if not writefile then
+        notify("이 실행기는 writefile 을 지원하지 않습니다.")
+        return
+    end
+    local out = {}
+    dumpTree(workspace, 0, out)
+    local ok, err = pcall(writefile, DUMP_FILE, table.concat(out, "\n"))
+    notify(ok and ("저장됨: " .. DUMP_FILE .. " (" .. #out .. "줄)") or ("저장 실패: " .. tostring(err)))
+end)
+
+btnTree.MouseButton1Click:Connect(renderTree)
+btnMobs.MouseButton1Click:Connect(renderMobs)
+
+renderTree()
+notify("workspace 탐색기 로드 완료")
