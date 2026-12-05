@@ -1,0 +1,324 @@
+-- sm_lone korean version 1.0 (King Legacy)
+-- 실행기: Solara
+-- 주의: 아래 CONFIG 의 "미확인" 항목은 게임에서 직접 확인해서 채워야 한다.
+-- 이 파일 안의 어떤 이름/경로도 실제 게임에서 측정한 값이 아니다.
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local VirtualUser = game:GetService("VirtualUser")
+local player = Players.LocalPlayer
+
+------------------------------------------------------------
+-- 설정 (게임 의존 값은 전부 여기 한 곳에만 둔다)
+------------------------------------------------------------
+local CONFIG = {
+    -- 미확인: 몬스터가 들어 있는 폴더 이름 후보. 비워 두면 workspace 전체에서 찾는다(느림).
+    ENEMY_FOLDER_NAMES = {},
+
+    -- 미확인: 레벨 구간별 몬스터 이름. 예) { {min = 1, max = 99, mob = "몬스터이름"} }
+    LEVEL_ZONES = {},
+
+    -- 미확인: 사냥할 보스 모델 이름들
+    BOSS_NAMES = {},
+
+    -- 미확인: 난이도별 던전 입장 ProximityPrompt 의 부모 이름
+    DUNGEON_ENTRY = {
+        ["이지"] = nil,
+        ["노말"] = nil,
+        ["하드"] = nil,
+    },
+
+    -- 미확인: 레벨을 담은 값 이름 (NumberValue/IntValue). 기본은 "Level" 이름을 재귀 탐색
+    LEVEL_VALUE_NAME = "Level",
+
+    MAX_LEVEL = 5450,
+    HOVER_HEIGHT = 8,
+    ATTACK_INTERVAL = 0.15,
+}
+
+------------------------------------------------------------
+-- 상태
+------------------------------------------------------------
+local state = {
+    levelFarm = false,
+    bossFarm = false,
+    dungeonFarm = false,
+    dungeonDifficulty = "이지",
+}
+
+------------------------------------------------------------
+-- 유틸
+------------------------------------------------------------
+local function notify(text)
+    pcall(function()
+        game:GetService("StarterGui"):SetCore("SendNotification", {
+            Title = "sm_lone", Text = text, Duration = 5,
+        })
+    end)
+end
+
+local function getRoot()
+    local char = player.Character
+    return char and char:FindFirstChild("HumanoidRootPart"), char
+end
+
+local function getLevel()
+    local found
+    for _, container in ipairs({ player, player:FindFirstChild("Data") }) do
+        if container then
+            local v = container:FindFirstChild(CONFIG.LEVEL_VALUE_NAME, true)
+            if v and (v:IsA("IntValue") or v:IsA("NumberValue")) then
+                found = v.Value
+                break
+            end
+        end
+    end
+    return found
+end
+
+local function isAlive(model)
+    local hum = model:FindFirstChildOfClass("Humanoid")
+    return hum and hum.Health > 0 and model:FindFirstChild("HumanoidRootPart") ~= nil
+end
+
+local function isPlayerModel(model)
+    return Players:GetPlayerFromCharacter(model) ~= nil
+end
+
+local function enemyContainers()
+    local list = {}
+    for _, name in ipairs(CONFIG.ENEMY_FOLDER_NAMES) do
+        local f = workspace:FindFirstChild(name)
+        if f then table.insert(list, f) end
+    end
+    if #list == 0 then table.insert(list, workspace) end
+    return list
+end
+
+-- names: 비어 있으면 이름 제한 없음
+local function nearestEnemy(names)
+    local root = getRoot()
+    if not root then return nil end
+    local best, bestDist
+    for _, container in ipairs(enemyContainers()) do
+        for _, obj in ipairs(container:GetDescendants()) do
+            if obj:IsA("Model") and not isPlayerModel(obj) and isAlive(obj) then
+                local ok = (names == nil) or (#names == 0)
+                if not ok then
+                    for _, n in ipairs(names) do
+                        if obj.Name == n then ok = true break end
+                    end
+                end
+                if ok then
+                    local d = (obj.HumanoidRootPart.Position - root.Position).Magnitude
+                    if not bestDist or d < bestDist then
+                        best, bestDist = obj, d
+                    end
+                end
+            end
+        end
+    end
+    return best
+end
+
+local function equipTool()
+    local _, char = getRoot()
+    if not char then return end
+    if char:FindFirstChildOfClass("Tool") then return end
+    local tool = player.Backpack:FindFirstChildOfClass("Tool")
+    if tool then
+        local hum = char:FindFirstChildOfClass("Humanoid")
+        if hum then hum:EquipTool(tool) end
+    end
+end
+
+local function attack()
+    local _, char = getRoot()
+    local tool = char and char:FindFirstChildOfClass("Tool")
+    if tool then pcall(function() tool:Activate() end) end
+    pcall(function() VirtualUser:ClickButton1(Vector2.new(0, 0)) end)
+end
+
+local function hoverOver(target)
+    local root = getRoot()
+    if not root or not target then return end
+    local trg = target.HumanoidRootPart
+    root.CFrame = trg.CFrame * CFrame.new(0, CONFIG.HOVER_HEIGHT, 0) * CFrame.Angles(-math.pi / 2, 0, 0)
+    root.AssemblyLinearVelocity = Vector3.zero
+end
+
+local function zoneMobNames(level)
+    for _, z in ipairs(CONFIG.LEVEL_ZONES) do
+        if level >= z.min and level <= z.max then return { z.mob } end
+    end
+    return nil
+end
+
+local function fightLoop(isActive, namesProvider)
+    while isActive() do
+        equipTool()
+        local target = nearestEnemy(namesProvider())
+        if target then
+            while isActive() and isAlive(target) do
+                hoverOver(target)
+                attack()
+                task.wait(CONFIG.ATTACK_INTERVAL)
+            end
+        else
+            task.wait(0.5)
+        end
+    end
+end
+
+------------------------------------------------------------
+-- 기능
+------------------------------------------------------------
+local function startLevelFarm()
+    task.spawn(function()
+        if #CONFIG.LEVEL_ZONES == 0 then
+            notify("LEVEL_ZONES 가 비어 있어 이름 제한 없이 가까운 몬스터를 사냥합니다.")
+        end
+        fightLoop(function()
+            if not state.levelFarm then return false end
+            local lv = getLevel()
+            if lv and lv >= CONFIG.MAX_LEVEL then
+                state.levelFarm = false
+                notify("최대 레벨 도달, 자동 레벨업 종료")
+                return false
+            end
+            return true
+        end, function()
+            local lv = getLevel()
+            return lv and zoneMobNames(lv) or nil
+        end)
+    end)
+end
+
+local function startBossFarm()
+    task.spawn(function()
+        if #CONFIG.BOSS_NAMES == 0 then
+            state.bossFarm = false
+            notify("BOSS_NAMES 가 비어 있어 보스 사냥을 시작할 수 없습니다.")
+            return
+        end
+        fightLoop(function() return state.bossFarm end, function() return CONFIG.BOSS_NAMES end)
+    end)
+end
+
+local function enterDungeon()
+    local entryName = CONFIG.DUNGEON_ENTRY[state.dungeonDifficulty]
+    if not entryName then
+        notify("DUNGEON_ENTRY[" .. state.dungeonDifficulty .. "] 가 설정되지 않았습니다.")
+        return false
+    end
+    local root = getRoot()
+    for _, obj in ipairs(workspace:GetDescendants()) do
+        if obj:IsA("ProximityPrompt") and obj.Parent and obj.Parent.Name == entryName then
+            local part = obj.Parent:IsA("BasePart") and obj.Parent or obj.Parent:FindFirstChildWhichIsA("BasePart", true)
+            if part and root then root.CFrame = part.CFrame * CFrame.new(0, 3, 0) end
+            task.wait(0.3)
+            if fireproximityprompt then fireproximityprompt(obj) else
+                notify("이 실행기에서 fireproximityprompt 를 지원하지 않습니다.")
+                return false
+            end
+            return true
+        end
+    end
+    notify("던전 입구를 찾지 못했습니다: " .. tostring(entryName))
+    return false
+end
+
+local function startDungeonFarm()
+    task.spawn(function()
+        if not enterDungeon() then
+            state.dungeonFarm = false
+            return
+        end
+        task.wait(3)
+        -- 던전 안에서는 이름 제한 없이 가까운 몬스터를 처리
+        fightLoop(function() return state.dungeonFarm end, function() return nil end)
+    end)
+end
+
+------------------------------------------------------------
+-- UI
+------------------------------------------------------------
+local function buildUI()
+    local parent = (gethui and gethui()) or game:GetService("CoreGui")
+    local old = parent:FindFirstChild("sm_lone_ui")
+    if old then old:Destroy() end
+
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "sm_lone_ui"
+    gui.ResetOnSpawn = false
+    gui.Parent = parent
+
+    local frame = Instance.new("Frame")
+    frame.Size = UDim2.new(0, 240, 0, 230)
+    frame.Position = UDim2.new(0, 20, 0.5, -115)
+    frame.BackgroundColor3 = Color3.fromRGB(25, 25, 30)
+    frame.BorderSizePixel = 0
+    frame.Active = true
+    frame.Draggable = true
+    frame.Parent = gui
+
+    local title = Instance.new("TextLabel")
+    title.Size = UDim2.new(1, 0, 0, 30)
+    title.BackgroundTransparency = 1
+    title.Text = "sm_lone 킹레거시 v1.0"
+    title.TextColor3 = Color3.new(1, 1, 1)
+    title.Font = Enum.Font.GothamBold
+    title.TextSize = 14
+    title.Parent = frame
+
+    local function makeButton(y, label, onClick)
+        local b = Instance.new("TextButton")
+        b.Size = UDim2.new(1, -20, 0, 32)
+        b.Position = UDim2.new(0, 10, 0, y)
+        b.BackgroundColor3 = Color3.fromRGB(60, 60, 70)
+        b.TextColor3 = Color3.new(1, 1, 1)
+        b.Font = Enum.Font.Gotham
+        b.TextSize = 13
+        b.Text = label .. ": 꺼짐"
+        b.Parent = frame
+        b.MouseButton1Click:Connect(function() onClick(b, label) end)
+        return b
+    end
+
+    local function toggle(key, starter)
+        return function(btn, label)
+            state[key] = not state[key]
+            btn.Text = label .. (state[key] and ": 켜짐" or ": 꺼짐")
+            btn.BackgroundColor3 = state[key] and Color3.fromRGB(40, 140, 80) or Color3.fromRGB(60, 60, 70)
+            if state[key] then starter() end
+        end
+    end
+
+    makeButton(40, "자동 레벨업 (1~5450)", toggle("levelFarm", startLevelFarm))
+    makeButton(78, "자동 보스 사냥", toggle("bossFarm", startBossFarm))
+    makeButton(116, "자동 던전", toggle("dungeonFarm", startDungeonFarm))
+
+    local diffs = { "이지", "노말", "하드" }
+    local idx = 1
+    makeButton(154, "던전 난이도", function(btn)
+        idx = idx % #diffs + 1
+        state.dungeonDifficulty = diffs[idx]
+        btn.Text = "던전 난이도: " .. diffs[idx]
+    end).Text = "던전 난이도: 이지"
+
+    local closeBtn = makeButton(192, "닫기", function()
+        state.levelFarm, state.bossFarm, state.dungeonFarm = false, false, false
+        gui:Destroy()
+    end)
+    closeBtn.Text = "닫기"
+end
+
+player.Idled:Connect(function()
+    pcall(function()
+        VirtualUser:CaptureController()
+        VirtualUser:ClickButton2(Vector2.new(0, 0))
+    end)
+end)
+
+buildUI()
+notify("sm_lone 로드 완료")
